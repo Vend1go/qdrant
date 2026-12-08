@@ -16,6 +16,7 @@ use segment::types::{
 };
 use shard::query::mmr::mmr_from_points_with_vector;
 use shard::query::planned_query::*;
+use shard::query::prefetch_results::{PrefetchResultsCollector, SourceScore};
 use shard::query::scroll::{QueryScrollRequestInternal, ScrollOrder};
 use shard::query::*;
 use shard::retrieve::record_internal::RecordInternal;
@@ -106,12 +107,17 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             merge_plan,
             with_payload,
             with_vector,
-            // Edge doesn't expose prefetch results yet
-            with_prefetch_scores: _,
+            with_prefetch_scores,
         } = root_plan;
 
-        let mut results =
-            self.recurse_prefetch(merge_plan, search_results, scroll_results, text_results, 0)?;
+        let mut results = self.recurse_prefetch(
+            merge_plan,
+            search_results,
+            scroll_results,
+            text_results,
+            0,
+            with_prefetch_scores,
+        )?;
         results.drain(..offset.min(results.len()));
 
         let [result] = self
@@ -133,6 +139,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         scroll_results: &mut Vec<Vec<ScoredPoint>>,
         text_results: &mut Vec<Vec<ScoredPoint>>,
         depth: usize,
+        with_prefetch_scores: bool,
     ) -> OperationResult<Vec<ScoredPoint>> {
         self.check_stopped()?;
         let MergePlan {
@@ -142,6 +149,15 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
 
         let max_len = merge_plan_sources.len();
         let mut sources = Vec::with_capacity(max_len);
+
+        let sources_score: Vec<SourceScore> = if with_prefetch_scores {
+            merge_plan_sources
+                .iter()
+                .map(Source::source_score)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // We need to preserve the order of the sources for some fusion strategies
         for source in merge_plan_sources {
@@ -164,6 +180,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                         scroll_results,
                         text_results,
                         depth + 1,
+                        with_prefetch_scores,
                     )?;
 
                     sources.push(merged);
@@ -177,14 +194,28 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 collection_level,
             } = rescore_stages;
 
+            // Record the results of the points in each source before the first stage
+            // rescores them. A collection-level stage after a shard-level one (root MMR)
+            // rescores a single list that already carries the results.
+            let mut prefetch_results = with_prefetch_scores
+                .then(|| PrefetchResultsCollector::collect(&mut sources, &sources_score));
+
             let shard_stage_result = if let Some(rescore_params) = shard_level {
-                vec![self.rescore(sources, rescore_params)?]
+                let mut rescored = self.rescore(sources, rescore_params)?;
+                if let Some(prefetch_results) = prefetch_results.take() {
+                    prefetch_results.attach(&mut rescored);
+                }
+                vec![rescored]
             } else {
                 sources
             };
 
             let collection_result = if let Some(rescore_params) = collection_level {
-                self.rescore(shard_stage_result, rescore_params)?
+                let mut rescored = self.rescore(shard_stage_result, rescore_params)?;
+                if let Some(prefetch_results) = prefetch_results.take() {
+                    prefetch_results.attach(&mut rescored);
+                }
+                rescored
             } else {
                 // Only one shard result is expected at this point.
                 shard_stage_result.into_iter().next().unwrap_or_default()

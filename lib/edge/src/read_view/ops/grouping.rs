@@ -18,6 +18,8 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             group_size,
         } = request;
         let mut query = ShardQueryRequest::from(query);
+        // Groups don't return prefetch scores, like the groups API of the server
+        query.with_prefetch_scores = false;
 
         // Groups are enriched with the user-requested payload and vectors at the end,
         // so candidates are fetched bare.
